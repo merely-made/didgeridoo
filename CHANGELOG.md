@@ -1,5 +1,9 @@
 ## Unreleased (fork)
 
+* The packages are `didgeridoo` and `didgeridoo-util`, and the library paths are
+  `didgeridoo::` and `didgeridoo_util::`. They were `piccolo` and `piccolo-util`,
+  the names of the upstream this fork tracks. `_VERSION` still reads `piccolo`.
+
 * `table.sort` and `table.move` compile on first use. Each state registers native
   placeholders under both names; the first call compiles the Lua source, replaces
   the placeholder in the `table` table (unless the script has already replaced it)

@@ -2,7 +2,7 @@
 //! library would round in its own way. The platform's results differ from libm's in up to a
 //! tenth of these samples on some machines, so the comparison is exact on purpose.
 
-use piccolo::{Closure, Executor, Lua, Table, Value};
+use didgeridoo::{Closure, Executor, Lua, Table, Value};
 
 const SAMPLES: i64 = 2000;
 

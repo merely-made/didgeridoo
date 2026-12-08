@@ -1,5 +1,5 @@
 use gc_arena::{Collect, Rootable};
-use piccolo::{Callback, CallbackReturn, Context, Singleton, Table, UserData};
+use didgeridoo::{Callback, CallbackReturn, Context, Singleton, Table, UserData};
 
 #[derive(Collect)]
 #[collect(no_drop)]

@@ -15,7 +15,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use piccolo::{io, Closure, Executor, Lua};
+use didgeridoo::{io, Closure, Executor, Lua};
 
 const SUITE_DIR: &str = "tests/lua-5.4-tests";
 /// The counts the family spec registry reads; set `LUA_SUITE_RECORD=1` to rewrite them.

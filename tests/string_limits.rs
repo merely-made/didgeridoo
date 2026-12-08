@@ -2,11 +2,11 @@
 //! per call, and it has no native recursion, so deep patterns and long subjects cannot overflow
 //! the Rust stack. Lua scripts cannot observe either, so they are tested from here.
 
-use piccolo::{Closure, Executor, Fuel, Lua};
+use didgeridoo::{Closure, Executor, Fuel, Lua};
 
 const START_FUEL: i32 = i32::MAX;
 
-fn start(lua: &mut Lua, code: &str) -> piccolo::StashedExecutor {
+fn start(lua: &mut Lua, code: &str) -> didgeridoo::StashedExecutor {
     lua.try_enter(|ctx| {
         let closure = Closure::load(ctx, None, code.as_bytes())?;
         Ok(ctx.stash(Executor::start(ctx, closure.into(), ())))

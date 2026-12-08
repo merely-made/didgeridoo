@@ -38,7 +38,7 @@ pub const DEFAULT_MAX_STRING_BYTES: usize = 1 << 30;
 ///
 /// ```
 /// # use gc_arena::Gc;
-/// # use piccolo::Lua;
+/// # use didgeridoo::Lua;
 /// # let mut lua = Lua::empty();
 /// lua.enter(|ctx| {
 ///     // Create a new `Gc<'gc, i32>` pointer using the `&Mutation` held inside `ctx`

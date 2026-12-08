@@ -1,6 +1,6 @@
 use std::cmp::Ordering;
 
-use piccolo::{Lua, Table, Value};
+use didgeridoo::{Lua, Table, Value};
 
 #[test]
 fn test_table_iter() {
@@ -18,10 +18,10 @@ fn test_table_iter() {
 
         let mut pairs = table.iter().collect::<Vec<_>>();
         pairs.sort_by(|&(ak, _), &(bk, _)| match (ak, bk) {
-            (piccolo::Value::Integer(a), piccolo::Value::Integer(b)) => a.cmp(&b),
-            (piccolo::Value::Integer(_), piccolo::Value::String(_)) => Ordering::Less,
-            (piccolo::Value::String(_), piccolo::Value::Integer(_)) => Ordering::Greater,
-            (piccolo::Value::String(a), piccolo::Value::String(b)) => a.cmp(&b),
+            (didgeridoo::Value::Integer(a), didgeridoo::Value::Integer(b)) => a.cmp(&b),
+            (didgeridoo::Value::Integer(_), didgeridoo::Value::String(_)) => Ordering::Less,
+            (didgeridoo::Value::String(_), didgeridoo::Value::Integer(_)) => Ordering::Greater,
+            (didgeridoo::Value::String(a), didgeridoo::Value::String(b)) => a.cmp(&b),
             _ => unreachable!(),
         });
 

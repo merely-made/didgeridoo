@@ -1,6 +1,6 @@
 use std::mem;
 
-use piccolo::{opcode::OpCode, Callback, Closure, String, Table, Thread, UserData, Value};
+use didgeridoo::{opcode::OpCode, Callback, Closure, String, Table, Thread, UserData, Value};
 
 #[test]
 fn test_sizes() {

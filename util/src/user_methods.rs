@@ -1,7 +1,7 @@
 use std::marker::PhantomData;
 
 use gc_arena::{arena::Root, barrier, Collect, Rootable, Static};
-use piccolo::{
+use didgeridoo::{
     Callback, CallbackReturn, Context, Error, Execution, FromMultiValue, IntoMultiValue,
     MetaMethod, Table, UserData,
 };

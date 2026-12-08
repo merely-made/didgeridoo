@@ -1,4 +1,4 @@
-use piccolo::{drive, Closure, DriveError, DriveLimits, Executor, Lua, StashedExecutor};
+use didgeridoo::{drive, Closure, DriveError, DriveLimits, Executor, Lua, StashedExecutor};
 
 const HEAP: usize = 16 * 1024 * 1024;
 const SMALL: u64 = 10_000;

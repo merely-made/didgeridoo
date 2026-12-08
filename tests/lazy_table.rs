@@ -1,4 +1,4 @@
-use piccolo::{Closure, Executor, Lua, Table, Value};
+use didgeridoo::{Closure, Executor, Lua, Table, Value};
 
 fn run(lua: &mut Lua, code: &str) -> String {
     let exec = lua
@@ -14,8 +14,8 @@ fn is_lua_closure(lua: &mut Lua, name: &'static str) -> bool {
     lua.enter(|ctx| {
         let t: Table = ctx.get_global("table").unwrap();
         matches!(
-            t.get_raw(piccolo::IntoValue::into_value(name, ctx)),
-            Value::Function(piccolo::Function::Closure(_))
+            t.get_raw(didgeridoo::IntoValue::into_value(name, ctx)),
+            Value::Function(didgeridoo::Function::Closure(_))
         )
     })
 }

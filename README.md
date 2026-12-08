@@ -1,3 +1,7 @@
+**Didgeridoo** is a fork of [piccolo](https://github.com/kyren/piccolo). Its
+packages are `didgeridoo` and `didgeridoo-util`; what the fork changes is in
+[CHANGELOG.md](CHANGELOG.md). The rest of this file is upstream's.
+
 [![crates.io](https://img.shields.io/crates/v/piccolo)](https://crates.io/crates/piccolo)
 [![docs.rs](https://docs.rs/piccolo/badge.svg)](https://docs.rs/piccolo)
 [![Build Status](https://img.shields.io/circleci/project/github/kyren/piccolo.svg)](https://circleci.com/gh/kyren/piccolo)

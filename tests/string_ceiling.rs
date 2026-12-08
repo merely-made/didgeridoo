@@ -2,7 +2,7 @@
 //! `Context::max_string_bytes`, whichever way it builds it. Each case runs twice, at the limit
 //! (the control, which must succeed) and one byte past it (which must fail).
 
-use piccolo::{Closure, Executor, Lua, DEFAULT_MAX_STRING_BYTES};
+use didgeridoo::{Closure, Executor, Lua, DEFAULT_MAX_STRING_BYTES};
 
 const LIMIT: usize = 1000;
 

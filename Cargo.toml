@@ -13,7 +13,7 @@ version = "0.3.3"
 edition = "2021"
 authors = ["kyren <catherine@kyju.org>"]
 license = "MIT"
-repository = "https://github.com/kyren/piccolo"
+repository = "https://github.com/merely-made/didgeridoo"
 
 [workspace.dependencies]
 ahash = "0.8"
@@ -29,10 +29,10 @@ rand = "0.10"
 serde = "1.0"
 thiserror = "1.0"
 
-piccolo = { path = "./", version = "0.3.3" }
+didgeridoo = { path = "./", version = "0.3.3" }
 
 [package]
-name = "piccolo"
+name = "didgeridoo"
 description = "Stackless Lua VM implemented in pure Rust"
 readme = "README.md"
 version.workspace = true

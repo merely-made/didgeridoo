@@ -1,6 +1,6 @@
 use std::fmt;
 
-use piccolo::{Context, Table, Value};
+use didgeridoo::{Context, Table, Value};
 use serde::ser;
 use thiserror::Error;
 
