@@ -1,7 +1,7 @@
 //! The bytes a Lua state holds, counted by the state itself.
 //!
 //! `gc-arena` counts live `Gc` pointers, not bytes, so each [`Lua`](crate::Lua) keeps its own
-//! [`Ledger`]. A value allocated with [`alloc`] counts its box; a buffer allocated with
+//! ledger. A value allocated with [`alloc`] counts its box; a buffer allocated with
 //! [`MetricsAlloc`] counts itself. Both subtract what they added when they are freed.
 //!
 //! Everything that allocates takes a `&Mutation`, so that is what finds the ledger: a `Lua`
