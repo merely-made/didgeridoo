@@ -1,4 +1,24 @@
-## Unreleased (fork)
+## [0.4.0]
+
+The first release under this name, and the first of the fork. It begins at
+piccolo 0.3.3.
+
+* `gc-arena` is 0.7, from crates.io. That version counts live pointers and not
+  bytes, so each state now keeps its own count of the memory it holds:
+  * `Lua::total_memory`, `collectgarbage("count")` and the heap ceiling of
+    `drive` still report bytes. `Lua::gc_metrics` counts pointers only.
+  * `Context::alloc` and `memory::alloc` allocate a value the count includes. An
+    embedder should use them in place of `Gc::new`, which it does not see.
+  * `memory::MetricsAlloc` replaces `gc_arena::allocator_api::MetricsAlloc`, in
+    `Stack::new`, `Stack::drain` and `Closure::from_parts` among others. The
+    boxed slices of a `FunctionPrototype` are wrapped in `memory::Traced`.
+  * `CallbackFn`, `Singleton`, `Any` and `UserData` take `Collect<'gc>`, and
+    `Sequence` has `gc_arena::collect::DynCollect<'gc>` as its supertrait.
+  * `InternedStringSet::new` is private; use `Context::interned_strings`.
+* Collection is paced by bytes as well as by pointers, so a script that makes a
+  few large strings is collected as readily as one that makes many small tables.
+  A dead interned string is freed in the first collection to find it, not the
+  second.
 
 * The packages are `didgeridoo` and `didgeridoo-util`, and the library paths are
   `didgeridoo::` and `didgeridoo_util::`. They were `piccolo` and `piccolo-util`,
@@ -12,7 +32,7 @@
   `rawget` and `type` see a function under both names throughout; behaviour is
   otherwise the same.
 
-* `piccolo::drive` steps an executor under `DriveLimits` (a fuel budget, `None`
+* `didgeridoo::drive` steps an executor under `DriveLimits` (a fuel budget, `None`
   for none, and a heap ceiling in bytes) and returns the fuel spent, or a
   `DriveError`: `OutOfFuel`, `OverHeap` or `Runtime`. It spends fuel in slices
   of 4,096, so the collector runs between them. The heap ceiling is the host's
@@ -20,8 +40,6 @@
 * `rand` moves from 0.8 to 0.10. `math.random` and `math.randomseed` sit behind
   the `random` feature, on by default; a host that wants repeatable scripts,
   or a target with no entropy source, leaves it off.
-* `gc-arena` comes from `mark-ik/gc-arena`, the same revision with its derive on
-  syn 3 and synstructure 0.14.
 * String library: string method lookup (`s:sub(1, 2)`; indexing a string reads
   the `string` table), `string.rep`, `string.format` (`%d %i %u %c %x %X %o %e %E
   %f %F %g %G %a %A %q %s %%`, with flags, width and precision; `%s` honours

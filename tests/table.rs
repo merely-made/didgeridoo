@@ -45,3 +45,65 @@ fn test_table_iter() {
         assert!(table.get_value(ctx, "3").is_nil());
     });
 }
+
+/// A table against a plain map, over a long random run of sets, removals and reads. The keys are
+/// few enough that they are often removed and set again, and cover the array part, the map part and
+/// the boundary between them.
+#[test]
+fn a_table_agrees_with_a_map() {
+    use std::collections::BTreeMap;
+
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let mut random = move |n: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state % n
+    };
+
+    let mut lua = Lua::core();
+    lua.enter(|ctx| {
+        for round in 0..40 {
+            let table = Table::new(&ctx);
+            let mut model = BTreeMap::<(bool, u64), i64>::new();
+            // Integer keys, or strings of the same digits, which are garbage collected.
+            let key = |(string, n): (bool, u64)| {
+                if string {
+                    Value::String(ctx.intern(n.to_string().as_bytes()))
+                } else {
+                    Value::Integer(n as i64)
+                }
+            };
+            let span = 4 << (round % 8);
+            for step in 0..2000 {
+                let k = (random(3) == 0, random(span));
+                let new = (random(5) > 1).then_some(step);
+                let old = table
+                    .set_raw(&ctx, key(k), new.map_or(Value::Nil, Value::Integer))
+                    .unwrap();
+                let expected = match new {
+                    Some(v) => model.insert(k, v),
+                    None => model.remove(&k),
+                };
+                assert_eq!(old.to_integer(), expected);
+
+                let k = (random(3) == 0, random(span));
+                assert_eq!(table.get_raw(key(k)).to_integer(), model.get(&k).copied());
+            }
+
+            let mut seen = BTreeMap::new();
+            for (k, v) in table.iter() {
+                let k = match k {
+                    Value::Integer(n) => (false, n as u64),
+                    Value::String(s) => (true, s.to_str().unwrap().parse().unwrap()),
+                    k => panic!("{k:?} was never set"),
+                };
+                assert_eq!(seen.insert(k, v.to_integer().unwrap()), None);
+                // Clearing a field while iterating is allowed.
+                table.set_raw(&ctx, key(k), Value::Nil).unwrap();
+            }
+            assert_eq!(seen, model);
+            assert_eq!(table.length(), 0);
+        }
+    });
+}

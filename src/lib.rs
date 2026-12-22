@@ -13,6 +13,7 @@ pub mod fuel;
 pub mod function;
 pub mod io;
 pub mod lua;
+pub mod memory;
 pub mod meta_ops;
 pub mod opcode;
 pub mod registry;

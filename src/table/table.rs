@@ -1,12 +1,12 @@
 use std::{
     fmt,
     hash::{Hash, Hasher},
-    i64, mem,
+    mem,
 };
 
 use gc_arena::{lock::RefLock, Collect, Gc, Mutation};
 
-use crate::{Context, FromValue, IntoValue, TypeError, Value};
+use crate::{memory, Context, FromValue, IntoValue, TypeError, Value};
 
 use super::raw::{InvalidTableKey, NextValue, RawTable};
 
@@ -60,7 +60,7 @@ impl<'gc> Table<'gc> {
         raw_table: RawTable<'gc>,
         metatable: Option<Table<'gc>>,
     ) -> Table<'gc> {
-        Self(Gc::new(
+        Self(memory::alloc(
             mc,
             RefLock::new(TableState {
                 raw_table,

@@ -1,7 +1,7 @@
 use allocator_api2::vec;
-use gc_arena::allocator_api::MetricsAlloc;
 
 use crate::{
+    memory::MetricsAlloc,
     meta_ops::{self, ConcatMetaResult, MetaResult},
     opcode::{Operation, RCIndex},
     table::RawTable,

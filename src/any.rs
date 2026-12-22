@@ -10,6 +10,8 @@ use gc_arena::{
     Collect, Gc, Mutation, Rootable,
 };
 
+use crate::memory;
+
 /// A `Gc` pointer to any type `T: Collect + 'gc` which allows safe downcasting.
 ///
 /// The optional `M` metadata parameter provides a way of including statically typed metadata along
@@ -104,20 +106,20 @@ impl<'gc, M> Clone for Any<'gc, M> {
 impl<'gc, M> Any<'gc, M> {
     pub fn new<R>(mc: &Mutation<'gc>, data: Root<'gc, R>) -> Self
     where
-        M: Collect + Default,
+        M: Collect<'gc> + Default,
         R: for<'a> Rootable<'a> + 'static,
-        Root<'gc, R>: Sized + Collect,
+        Root<'gc, R>: Sized + Collect<'gc>,
     {
         Self::with_metadata::<R>(mc, M::default(), data)
     }
 
     pub fn with_metadata<R>(mc: &Mutation<'gc>, metadata: M, data: Root<'gc, R>) -> Self
     where
-        M: Collect,
+        M: Collect<'gc>,
         R: for<'a> Rootable<'a> + 'static,
-        Root<'gc, R>: Sized + Collect,
+        Root<'gc, R>: Sized + Collect<'gc>,
     {
-        let val = Gc::new(
+        let val = memory::alloc(
             mc,
             Value::<M, Root<'gc, R>> {
                 header: AnyInner {

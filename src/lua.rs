@@ -3,12 +3,13 @@ use std::ops;
 use gc_arena::{
     arena::{CollectionPhase, Root},
     lock::Lock,
-    metrics::Metrics,
-    Arena, Collect, Gc, Mutation, Rootable,
+    metrics::{Metrics, Pacing},
+    Arena, Collect, Finalization, Gc, Mutation, Rootable,
 };
 
 use crate::{
     finalizers::Finalizers,
+    memory::{self, Ledger, Visit},
     stash::{Fetchable, Stashable},
     stdlib::{load_base, load_coroutine, load_io, load_math, load_string, load_table, load_utf8},
     string::InternedStringSet,
@@ -37,12 +38,11 @@ pub const DEFAULT_MAX_STRING_BYTES: usize = 1 << 30;
 /// to `Mutation` that can be used like so:
 ///
 /// ```
-/// # use gc_arena::Gc;
-/// # use didgeridoo::Lua;
+/// # use didgeridoo::{memory, Lua};
 /// # let mut lua = Lua::empty();
 /// lua.enter(|ctx| {
 ///     // Create a new `Gc<'gc, i32>` pointer using the `&Mutation` held inside `ctx`
-///     let p = Gc::new(&ctx, 13);
+///     let p = memory::alloc(&ctx, 13);
 /// });
 /// ```
 #[derive(Copy, Clone)]
@@ -76,6 +76,16 @@ impl<'gc> Context<'gc> {
         self.state.finalizers
     }
 
+    /// Allocate a value in the state's heap, counted against its memory. Calls [`memory::alloc`].
+    pub fn alloc<T: Collect<'gc> + 'gc>(self, value: T) -> Gc<'gc, T> {
+        memory::alloc(&self, value)
+    }
+
+    /// The bytes this state holds, as [`Lua::total_memory`].
+    pub fn total_memory(self) -> usize {
+        Ledger::of(&self).bytes()
+    }
+
     /// The longest string, in bytes, a script may build with `..`, `string.rep`,
     /// `string.format`, `string.gsub` or `table.concat`. A longer result is an error.
     pub fn max_string_bytes(self) -> usize {
@@ -106,7 +116,7 @@ impl<'gc> Context<'gc> {
     pub fn singleton<S>(self) -> &'gc Root<'gc, S>
     where
         S: for<'a> Rootable<'a> + 'static,
-        Root<'gc, S>: Sized + Singleton<'gc> + Collect,
+        Root<'gc, S>: Sized + Singleton<'gc> + Collect<'gc>,
     {
         self.state.registry.singleton::<S>(self)
     }
@@ -146,6 +156,7 @@ impl<'gc> ops::Deref for Context<'gc> {
 /// to create a `Lua` instance.
 pub struct Lua {
     arena: Arena<Rootable![State<'_>]>,
+    ledger: Ledger,
 }
 
 impl Default for Lua {
@@ -157,9 +168,18 @@ impl Default for Lua {
 impl Lua {
     /// Create a new `Lua` instance with no parts of the stdlib loaded.
     pub fn empty() -> Self {
-        Lua {
-            arena: Arena::<Rootable![State<'_>]>::new(|mc| State::new(mc)),
-        }
+        // `gc-arena`'s own minimum suits a state with the stdlib loaded. A state with a few dozen
+        // objects would sleep through many times its size in large strings.
+        const PACING: Pacing = Pacing {
+            min_sleep: 32,
+            ..Pacing::DEFAULT
+        };
+
+        let ledger = Ledger::default();
+        let arena =
+            Arena::<Rootable![State<'_>]>::new(|mc| memory::within(mc, &ledger, || State::new(mc)));
+        arena.metrics().set_pacing(PACING);
+        Lua { arena, ledger }
     }
 
     /// Create a new `Lua` instance with the core stdlib loaded.
@@ -203,30 +223,31 @@ impl Lua {
         })
     }
 
-    /// Size of all memory used by this Lua context.
+    /// Size, in bytes, of all memory used by this Lua context.
     ///
-    /// This is equivalent to `self.gc_metrics().total_allocation()`. This counts all `Gc` allocated
-    /// memory and also all data Lua datastructures held inside `Gc`, as they are tracked as
-    /// "external allocations" in `gc-arena`.
+    /// This counts every Lua value and the buffers they own. What an embedder allocates counts
+    /// too, if it does so through this crate; see [`memory::alloc`].
     pub fn total_memory(&self) -> usize {
-        self.gc_metrics().total_allocation()
+        self.ledger.bytes()
     }
 
-    /// Finish the current collection cycle completely, calls `gc_arena::Arena::collect_all()`.
+    /// Finish the current collection cycle completely, calls `gc_arena::Arena::finish_cycle()`.
     pub fn gc_collect(&mut self) {
         if self.arena.collection_phase() != CollectionPhase::Sweeping {
-            self.arena.mark_all().unwrap().finalize(|fc, root| {
+            self.arena.finish_marking().unwrap().finalize(|fc, root| {
                 root.finalizers.prepare(fc);
             });
-            self.arena.mark_all().unwrap().finalize(|fc, root| {
-                root.finalizers.finalize(fc);
+            let ledger = &self.ledger;
+            self.arena.finish_marking().unwrap().finalize(|fc, root| {
+                root.finalize(fc, ledger);
             });
         }
 
-        self.arena.collect_all();
+        self.arena.finish_cycle();
         assert!(self.arena.collection_phase() == CollectionPhase::Sleeping);
     }
 
+    /// The collector's own metrics, which count `Gc` pointers; [`Lua::total_memory`] counts bytes.
     pub fn gc_metrics(&self) -> &Metrics {
         self.arena.metrics()
     }
@@ -246,22 +267,30 @@ impl Lua {
     where
         F: for<'gc> FnOnce(Context<'gc>) -> T,
     {
-        const COLLECTOR_GRANULARITY: f64 = 1024.0;
+        // In `Gc` pointers.
+        const COLLECTOR_GRANULARITY: f64 = 16.0;
 
-        let r = self.arena.mutate(move |mc, state| f(state.ctx(mc)));
+        let ledger = &self.ledger;
+        let visit = Visit::start(ledger, self.arena.metrics());
+        let r = self
+            .arena
+            .mutate(|mc, state| memory::within(mc, ledger, || f(state.ctx(mc))));
+        visit.finish(ledger, self.arena.metrics());
         if self.arena.metrics().allocation_debt() > COLLECTOR_GRANULARITY {
             if self.arena.collection_phase() == CollectionPhase::Sweeping {
-                self.arena.collect_debt();
+                // Not `collect_debt`, which can run on through the next mark phase and miss the
+                // finalizers.
+                self.arena.cycle_debt();
             } else {
                 if let Some(marked) = self.arena.mark_debt() {
                     marked.finalize(|fc, root| {
                         root.finalizers.prepare(fc);
                     });
-                    self.arena.mark_all().unwrap().finalize(|fc, root| {
-                        root.finalizers.finalize(fc);
+                    self.arena.finish_marking().unwrap().finalize(|fc, root| {
+                        root.finalize(fc, ledger);
                     });
                     // Immediately transition to `CollectionPhase::Sweeping`.
-                    self.arena.mark_all().unwrap().start_sweeping();
+                    self.arena.finish_marking().unwrap().start_sweeping();
                 }
             }
         }
@@ -325,8 +354,18 @@ impl<'gc> State<'gc> {
             registry: Registry::new(mc),
             strings: InternedStringSet::new(mc),
             finalizers: Finalizers::new(mc),
-            max_string_bytes: Gc::new(mc, Lock::new(DEFAULT_MAX_STRING_BYTES)),
+            max_string_bytes: memory::alloc(mc, Lock::new(DEFAULT_MAX_STRING_BYTES)),
         }
+    }
+
+    /// Let go of everything that is about to be freed. The arena must be fully marked, and must begin
+    /// to sweep before it is next mutated: threads and interned strings are held by address, on the
+    /// promise that this runs before every sweep.
+    fn finalize(&self, fc: &Finalization<'gc>, ledger: &Ledger) {
+        memory::within(fc, ledger, || {
+            self.finalizers.finalize(fc);
+            self.strings.forget_dead(fc);
+        });
     }
 
     fn ctx(&'gc self, mutation: &'gc Mutation<'gc>) -> Context<'gc> {

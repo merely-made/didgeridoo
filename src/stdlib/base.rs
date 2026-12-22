@@ -329,7 +329,7 @@ pub fn load_base<'gc>(ctx: Context<'gc>) {
         Callback::from_fn(&ctx, move |ctx, _, mut stack| {
             match stack.consume::<Option<String>>(ctx)? {
                 Some(arg) if arg == "count" => {
-                    stack.into_back(ctx, ctx.metrics().total_allocation() as f64 / 1024.0);
+                    stack.into_back(ctx, ctx.total_memory() as f64 / 1024.0);
                 }
                 Some(_) => {
                     return Err("bad argument to 'collectgarbage'".into_value(ctx).into());

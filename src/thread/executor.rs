@@ -1,11 +1,12 @@
 use std::hash::{Hash, Hasher};
 
 use allocator_api2::vec;
-use gc_arena::{allocator_api::MetricsAlloc, lock::RefLock, Collect, Gc, Mutation};
+use gc_arena::{lock::RefLock, Collect, Gc, Mutation};
 use thiserror::Error;
 
 use crate::{
     compiler::{FunctionRef, LineNumber},
+    memory::{self, MetricsAlloc, Traced},
     thread::BadThreadMode,
     CallbackReturn, Context, Error, FromMultiValue, Fuel, Function, IntoMultiValue, SequencePoll,
     Stack, String, Thread, ThreadMode, Variadic,
@@ -42,7 +43,7 @@ pub struct BadExecutorMode {
 #[derive(Debug, Collect)]
 #[collect(no_drop)]
 pub struct ExecutorState<'gc> {
-    thread_stack: vec::Vec<Thread<'gc>, MetricsAlloc<'gc>>,
+    thread_stack: Traced<vec::Vec<Thread<'gc>, MetricsAlloc<'gc>>>,
 }
 
 pub type ExecutorInner<'gc> = RefLock<ExecutorState<'gc>>;
@@ -99,10 +100,10 @@ impl<'gc> Executor<'gc> {
     /// If the provided thread is in [`ThreadMode::Waiting`] or [`ThreadMode::Running`], then this
     /// will return `Err(BadThreadMode)`.
     pub fn run(mc: &Mutation<'gc>, thread: Thread<'gc>) -> Result<Self, BadThreadMode> {
-        let executor = Executor(Gc::new(
+        let executor = Executor(memory::alloc(
             mc,
             RefLock::new(ExecutorState {
-                thread_stack: vec::Vec::new_in(MetricsAlloc::new(mc)),
+                thread_stack: vec::Vec::new_in(MetricsAlloc::new(mc)).into(),
             }),
         ));
         executor.reset(mc, thread)?;

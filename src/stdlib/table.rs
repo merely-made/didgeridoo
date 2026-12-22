@@ -8,6 +8,7 @@ use crate::{
     async_callback::{AsyncSequence, Locals},
     async_sequence,
     fuel::count_fuel,
+    memory,
     meta_ops::{self, concat_separated, ConcatMetaResult, MetaResult},
     table::RawTable,
     BoxSequence, Callback, CallbackReturn, Closure, Context, Error, Execution, Function, IntoValue,
@@ -133,7 +134,7 @@ fn lazy_lua<'gc>(
     chunk: &'static str,
     src: &'static str,
 ) {
-    let lazy = Gc::new(
+    let lazy = memory::alloc(
         &ctx,
         LazyLua {
             table,

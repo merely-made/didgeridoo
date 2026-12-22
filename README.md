@@ -43,8 +43,8 @@ abstractions which *leak* unsafety, it should always be possible to interact
 with even low level details of `piccolo` without using `unsafe`.
 
 The current primary sources of unsafety:
-  * The particularly weird requirements of Lua tables require using hashbrown's
-    low level RawTable API.
+  * Interned strings and the list of threads awaiting finalization are held by
+    address, and are dropped from their tables before each sweep frees them.
   * Userdata requires unsafety to allow for downcasting non-'static userdata
     with a safe interface.
   * The implementation of async `Sequence`s require unsafety to "tunnel" the
@@ -187,9 +187,10 @@ execution that can occur, bounding both the CPU time used and also the amount of
 memory allocation that can occur within a single `Executor::step` call (assuming
 certain rules are followed w.r.t. provided callbacks).
 
-The VM also now accurately tracks all memory allocated within its inner
-`gc-arena::Arena` using `gc-arena` memory tracking features. This can extend
-to userdata and userdata APIs, and assuming the correct rules are followed in
+The VM also accurately tracks, in bytes, all memory allocated within its inner
+`gc-arena::Arena`. `gc-arena` itself counts only pointers, so the VM keeps the
+count; see `memory::alloc` and `memory::MetricsAlloc`. This can extend to
+userdata and userdata APIs, and assuming the correct rules are followed in
 exposed userdata and callbacks, allows for accurate memory reporting and memory
 limits.
 

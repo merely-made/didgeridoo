@@ -3,8 +3,8 @@ use std::pin::Pin;
 use gc_arena::{Collect, Gc, Mutation};
 
 use crate::{
-    BoxSequence, Callback, CallbackReturn, Closure, Context, Error, Execution, IntoMultiValue,
-    Sequence, SequencePoll, Stack,
+    memory, BoxSequence, Callback, CallbackReturn, Closure, Context, Error, Execution,
+    IntoMultiValue, Sequence, SequencePoll, Stack,
 };
 
 /// Any callable Lua value (either a [`Closure`] or a [`Callback`]).
@@ -36,7 +36,7 @@ impl<'gc> Function<'gc> {
     /// etc.
     pub fn compose<I>(mc: &Mutation<'gc>, functions: I) -> Self
     where
-        I: AsRef<[Function<'gc>]> + Collect + 'gc,
+        I: AsRef<[Function<'gc>]> + Collect<'gc> + 'gc,
     {
         #[derive(Collect)]
         #[collect(no_drop)]
@@ -44,7 +44,7 @@ impl<'gc> Function<'gc> {
 
         impl<'gc, I> Sequence<'gc> for Compose<'gc, I>
         where
-            I: AsRef<[Function<'gc>]> + Collect,
+            I: AsRef<[Function<'gc>]> + Collect<'gc>,
         {
             fn poll(
                 self: Pin<&mut Self>,
@@ -69,7 +69,7 @@ impl<'gc> Function<'gc> {
 
         Self::Callback(Callback::from_fn_with(
             mc,
-            Gc::new(mc, functions),
+            memory::alloc(mc, functions),
             |functions, ctx, _, _| {
                 if (**functions).as_ref().is_empty() {
                     Ok(CallbackReturn::Return)
@@ -89,7 +89,7 @@ impl<'gc> Function<'gc> {
     /// that calls `f(a, b, c, ...)`.
     pub fn bind<A>(self, mc: &Mutation<'gc>, args: A) -> Self
     where
-        A: IntoMultiValue<'gc> + Collect + Clone + 'gc,
+        A: IntoMultiValue<'gc> + Collect<'gc> + Clone + 'gc,
     {
         Self::Callback(Callback::from_fn_with(
             mc,

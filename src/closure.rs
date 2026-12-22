@@ -1,11 +1,12 @@
 use std::hash::{Hash, Hasher};
 
 use allocator_api2::{boxed, vec, SliceExt};
-use gc_arena::{allocator_api::MetricsAlloc, lock::Lock, Collect, Gc, Mutation};
+use gc_arena::{lock::Lock, Collect, Gc, Mutation};
 use thiserror::Error;
 
 use crate::{
     compiler::{self, CompiledPrototype, FunctionRef, LineNumber},
+    memory::{self, MetricsAlloc, Traced},
     opcode::OpCode,
     thread::OpenUpValue,
     types::UpValueDescriptor,
@@ -38,11 +39,11 @@ pub struct FunctionPrototype<'gc> {
     pub fixed_params: u8,
     pub has_varargs: bool,
     pub stack_size: u16,
-    pub constants: boxed::Box<[Constant<String<'gc>>], MetricsAlloc<'gc>>,
-    pub opcodes: boxed::Box<[OpCode], MetricsAlloc<'gc>>,
-    pub opcode_line_numbers: boxed::Box<[(usize, LineNumber)], MetricsAlloc<'gc>>,
-    pub upvalues: boxed::Box<[UpValueDescriptor], MetricsAlloc<'gc>>,
-    pub prototypes: boxed::Box<[Gc<'gc, FunctionPrototype<'gc>>], MetricsAlloc<'gc>>,
+    pub constants: Traced<boxed::Box<[Constant<String<'gc>>], MetricsAlloc<'gc>>>,
+    pub opcodes: Traced<boxed::Box<[OpCode], MetricsAlloc<'gc>>>,
+    pub opcode_line_numbers: Traced<boxed::Box<[(usize, LineNumber)], MetricsAlloc<'gc>>>,
+    pub upvalues: Traced<boxed::Box<[UpValueDescriptor], MetricsAlloc<'gc>>>,
+    pub prototypes: Traced<boxed::Box<[Gc<'gc, FunctionPrototype<'gc>>], MetricsAlloc<'gc>>>,
 }
 
 impl<'gc> FunctionPrototype<'gc> {
@@ -89,7 +90,7 @@ impl<'gc> FunctionPrototype<'gc> {
                 compiled_function
                     .prototypes
                     .iter()
-                    .map(|cf| Gc::new(mc, new(mc, chunk_name, cf, map_string))),
+                    .map(|cf| memory::alloc(mc, new(mc, chunk_name, cf, map_string))),
             );
 
             FunctionPrototype {
@@ -101,11 +102,11 @@ impl<'gc> FunctionPrototype<'gc> {
                 fixed_params: compiled_function.fixed_params,
                 has_varargs: compiled_function.has_varargs,
                 stack_size: compiled_function.stack_size,
-                constants: constants.into_boxed_slice(),
-                opcodes: opcodes.into_boxed_slice(),
-                opcode_line_numbers: opcode_line_numbers.into_boxed_slice(),
-                upvalues: upvalues.into_boxed_slice(),
-                prototypes: prototypes.into_boxed_slice(),
+                constants: constants.into_boxed_slice().into(),
+                opcodes: opcodes.into_boxed_slice().into(),
+                opcode_line_numbers: opcode_line_numbers.into_boxed_slice().into(),
+                upvalues: upvalues.into_boxed_slice().into(),
+                prototypes: prototypes.into_boxed_slice().into(),
             }
         }
 
@@ -156,7 +157,7 @@ pub struct UpValue<'gc>(Gc<'gc, UpValueInner<'gc>>);
 
 impl<'gc> UpValue<'gc> {
     pub fn new(mc: &Mutation<'gc>, state: UpValueState<'gc>) -> Self {
-        Self(Gc::new(mc, Lock::new(state)))
+        Self(memory::alloc(mc, Lock::new(state)))
     }
 
     pub fn from_inner(inner: Gc<'gc, UpValueInner<'gc>>) -> Self {
@@ -188,7 +189,7 @@ pub enum ClosureError {
 #[collect(no_drop)]
 pub struct ClosureInner<'gc> {
     proto: Gc<'gc, FunctionPrototype<'gc>>,
-    upvalues: vec::Vec<UpValue<'gc>, MetricsAlloc<'gc>>,
+    upvalues: Traced<vec::Vec<UpValue<'gc>, MetricsAlloc<'gc>>>,
 }
 
 /// A garbage collected pointer to an executable Lua function.
@@ -222,23 +223,23 @@ impl<'gc> Closure<'gc> {
         proto: FunctionPrototype<'gc>,
         environment: Option<Table<'gc>>,
     ) -> Result<Closure<'gc>, ClosureError> {
-        let proto = Gc::new(mc, proto);
+        let proto = memory::alloc(mc, proto);
         let mut upvalues = vec::Vec::new_in(MetricsAlloc::new(mc));
 
         if !proto.upvalues.is_empty() {
             if proto.upvalues.len() > 1 || proto.upvalues[0] != UpValueDescriptor::Environment {
                 return Err(ClosureError::HasUpValues);
             } else if let Some(environment) = environment {
-                upvalues.push(UpValue(Gc::new(
+                upvalues.push(UpValue::new(
                     mc,
-                    Lock::new(UpValueState::Closed(Value::Table(environment))),
-                )));
+                    UpValueState::Closed(Value::Table(environment)),
+                ));
             } else {
                 return Err(ClosureError::RequiresEnv);
             }
         }
 
-        Ok(Closure(Gc::new(mc, ClosureInner { proto, upvalues })))
+        Ok(Self::from_parts(mc, proto, upvalues))
     }
 
     pub fn from_parts(
@@ -246,7 +247,13 @@ impl<'gc> Closure<'gc> {
         proto: Gc<'gc, FunctionPrototype<'gc>>,
         upvalues: vec::Vec<UpValue<'gc>, MetricsAlloc<'gc>>,
     ) -> Self {
-        Self(Gc::new(mc, ClosureInner { proto, upvalues }))
+        Self(memory::alloc(
+            mc,
+            ClosureInner {
+                proto,
+                upvalues: upvalues.into(),
+            },
+        ))
     }
 
     pub fn from_inner(inner: Gc<'gc, ClosureInner<'gc>>) -> Self {

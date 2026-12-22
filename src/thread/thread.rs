@@ -4,14 +4,13 @@ use std::{
 };
 
 use allocator_api2::vec;
-use gc_arena::{
-    allocator_api::MetricsAlloc, lock::RefLock, Collect, Finalization, Gc, GcWeak, Mutation,
-};
+use gc_arena::{lock::RefLock, Collect, Finalization, Gc, GcWeak, Mutation};
 use thiserror::Error;
 
 use crate::{
     closure::{UpValue, UpValueState},
     fuel::count_fuel,
+    memory::{self, MetricsAlloc, Traced},
     meta_ops,
     types::{RegisterIndex, VarCount},
     BoxSequence, Callback, Closure, Context, Error, FromMultiValue, Fuel, Function, IntoMultiValue,
@@ -75,15 +74,15 @@ impl<'gc> Hash for Thread<'gc> {
 
 impl<'gc> Thread<'gc> {
     pub fn new(ctx: Context<'gc>) -> Thread<'gc> {
-        let p = Gc::new(
+        let p = memory::alloc(
             &ctx,
             RefLock::new(ThreadState {
-                frames: vec::Vec::new_in(MetricsAlloc::new(&ctx)),
-                stack: vec::Vec::new_in(MetricsAlloc::new(&ctx)),
-                open_upvalues: vec::Vec::new_in(MetricsAlloc::new(&ctx)),
+                frames: vec::Vec::new_in(MetricsAlloc::new(&ctx)).into(),
+                stack: vec::Vec::new_in(MetricsAlloc::new(&ctx)).into(),
+                open_upvalues: vec::Vec::new_in(MetricsAlloc::new(&ctx)).into(),
             }),
         );
-        ctx.finalizers().register_thread(&ctx, p);
+        ctx.finalizers().register_thread(p);
         Thread(p)
     }
 
@@ -327,9 +326,9 @@ pub(super) enum Frame<'gc> {
 #[derive(Debug, Collect)]
 #[collect(no_drop)]
 pub struct ThreadState<'gc> {
-    pub(super) frames: vec::Vec<Frame<'gc>, MetricsAlloc<'gc>>,
-    pub(super) stack: vec::Vec<Value<'gc>, MetricsAlloc<'gc>>,
-    pub(super) open_upvalues: vec::Vec<UpValue<'gc>, MetricsAlloc<'gc>>,
+    pub(super) frames: Traced<vec::Vec<Frame<'gc>, MetricsAlloc<'gc>>>,
+    pub(super) stack: Traced<vec::Vec<Value<'gc>, MetricsAlloc<'gc>>>,
+    pub(super) open_upvalues: Traced<vec::Vec<UpValue<'gc>, MetricsAlloc<'gc>>>,
 }
 
 impl<'gc> ThreadState<'gc> {
@@ -504,7 +503,7 @@ impl<'gc> ThreadState<'gc> {
     }
 
     fn resurrect_live_upvalues(&self, fc: &Finalization<'gc>) {
-        for &upval in &self.open_upvalues {
+        for &upval in self.open_upvalues.iter() {
             if !Gc::is_dead(fc, UpValue::into_inner(upval)) {
                 match upval.get() {
                     UpValueState::Open(open_upvalue) => {

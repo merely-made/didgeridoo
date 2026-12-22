@@ -1,18 +1,20 @@
 use std::{
-    alloc, fmt,
+    alloc,
+    cell::RefCell,
+    fmt,
     hash::{BuildHasherDefault, Hash, Hasher},
     ops, slice,
     str::{self, Utf8Error},
 };
 
 use ahash::AHasher;
-use gc_arena::{
-    allocator_api::MetricsAlloc, barrier::Unlock, lock::RefLock, metrics::Metrics, Collect,
-    Collection, Gc, GcWeak, Mutation, Static,
-};
-use hashbrown::{hash_map, raw::RawTable, HashMap};
+use gc_arena::{barrier::Unlock, lock::RefLock, Collect, Finalization, Gc, Mutation, Static};
+use hashbrown::{hash_map, HashMap, HashTable};
 
-use crate::compiler::string_utils::{debug_utf8_lossy, display_utf8_lossy};
+use crate::{
+    compiler::string_utils::{debug_utf8_lossy, display_utf8_lossy},
+    memory::{self, Ledger, MetricsAlloc, Traced},
+};
 
 /// The Lua string type.
 ///
@@ -44,14 +46,15 @@ impl<'gc> String<'gc> {
         #[repr(C)]
         struct Owned {
             header: StringInner,
-            metrics: Metrics,
+            // Counts the buffer.
+            ledger: Ledger,
         }
 
         impl Drop for Owned {
             fn drop(&mut self) {
                 match self.header.buffer {
                     Buffer::Indirect(ptr) => unsafe {
-                        self.metrics.mark_external_deallocation(ptr.len());
+                        self.ledger.sub(ptr.len());
                         drop(Box::from_raw(ptr as *mut [u8]));
                     },
                     Buffer::Inline(_) => unreachable!(),
@@ -59,17 +62,17 @@ impl<'gc> String<'gc> {
             }
         }
 
-        let metrics = mc.metrics().clone();
-        metrics.mark_external_allocation(s.len());
+        let ledger = Ledger::of(mc);
+        ledger.add(s.len());
         let owned = Owned {
             header: StringInner {
                 hash: str_hash(&s),
                 buffer: Buffer::Indirect(Box::into_raw(s)),
             },
-            metrics,
+            ledger,
         };
         // SAFETY: We know we can cast to `StringInner` because `Owned` is `#[repr(C)]`
-        String(unsafe { Gc::cast::<StringInner>(Gc::new(mc, owned)) })
+        String(unsafe { Gc::cast::<StringInner>(memory::alloc(mc, owned)) })
     }
 
     pub fn from_slice(mc: &Mutation<'gc>, s: impl AsRef<[u8]>) -> String<'gc> {
@@ -90,14 +93,14 @@ impl<'gc> String<'gc> {
             assert!(s.len() <= N);
             let mut string = InlineString {
                 header: StringInner {
-                    hash: str_hash(&s),
+                    hash: str_hash(s),
                     buffer: Buffer::Inline(s.len()),
                 },
                 array: [0; N],
             };
             string.array[0..s.len()].copy_from_slice(s);
 
-            let string = Gc::new(mc, string);
+            let string = memory::alloc(mc, string);
             // SAFETY: We know we can cast to `StringInner` because `InlineString` is `#[repr(C)]`
             // and `header` is the first field.
             unsafe { String(Gc::cast::<StringInner>(string)) }
@@ -118,7 +121,7 @@ impl<'gc> String<'gc> {
     }
 
     pub fn from_static<S: ?Sized + AsRef<[u8]>>(mc: &Mutation<'gc>, s: &'static S) -> String<'gc> {
-        String(Gc::new(
+        String(memory::alloc(
             mc,
             StringInner {
                 hash: str_hash(s.as_ref()),
@@ -221,70 +224,54 @@ impl<'gc> Hash for String<'gc> {
     }
 }
 
-struct InternedDynStringsInner<'gc>(
-    RefLock<RawTable<(GcWeak<'gc, StringInner>, u64), MetricsAlloc<'gc>>>,
-);
+// The table does not keep its strings alive, and holds them by address rather than by `GcWeak`.
+// `Lua` calls `InternedStringSet::forget_dead` between the end of marking and the start of every
+// sweep, so a string leaves the table before it is freed, and every address in it is good.
+//
+// A `GcWeak` would keep the box of a dead string allocated for a cycle more. Most strings a script
+// makes are interned, so the collector would take that garbage for live data and sleep longer after
+// each cycle than the one before.
+type DynStrings<'gc> = HashTable<(*const StringInner, u64), MetricsAlloc<'gc>>;
 
 #[derive(Copy, Clone, Collect)]
 #[collect(no_drop)]
 struct InternedDynStrings<'gc>(Gc<'gc, InternedDynStringsInner<'gc>>);
 
-unsafe impl<'gc> Collect for InternedDynStringsInner<'gc> {
-    fn trace(&self, cc: &Collection) {
-        // SAFETY: No new Gc pointers are adopted or reparented.
-        let mut dyn_strings = unsafe { self.0.unlock_unchecked() }.borrow_mut();
-        unsafe {
-            for bucket in dyn_strings.iter() {
-                let s = bucket.as_ref().0;
-                if s.is_dropped(cc) {
-                    // SAFETY: it is okay to erase items yielded by the iterator.
-                    dyn_strings.erase(bucket);
-                } else {
-                    s.trace(cc);
-                }
-            }
-        }
-    }
+struct InternedDynStringsInner<'gc>(RefCell<DynStrings<'gc>>);
+
+// SAFETY: There is no `Gc` or `GcWeak` in the table; see `DynStrings` for why its addresses hold.
+unsafe impl<'gc> Collect<'gc> for InternedDynStringsInner<'gc> {
+    const NEEDS_TRACE: bool = false;
 }
 
 impl<'gc> InternedDynStrings<'gc> {
     fn new(mc: &Mutation<'gc>) -> Self {
-        Self(Gc::new(
+        Self(memory::alloc(
             mc,
-            InternedDynStringsInner(RefLock::new(RawTable::new_in(MetricsAlloc::new(mc)))),
+            InternedDynStringsInner(RefCell::new(HashTable::new_in(MetricsAlloc::new(mc)))),
         ))
     }
 
     fn intern(self, mc: &Mutation<'gc>, s: &[u8]) -> String<'gc> {
-        // SAFETY: If a new string is added, we call the write barrier.
-        let mut dyn_strings = unsafe { self.0 .0.unlock_unchecked() }.borrow_mut();
+        // SAFETY: See `DynStrings`.
+        let string = |ptr| String::from_inner(unsafe { Gc::from_ptr(ptr) });
 
-        // SAFETY: The RawTable outlives the iterator
-        unsafe {
-            for bucket in dyn_strings.iter_hash(str_hash(s)) {
-                let (key, _) = *bucket.as_ref();
-                if let Some(st) = key.upgrade(mc).map(String::from_inner) {
-                    if st == s {
-                        return st;
-                    }
-                } else {
-                    // SAFETY: it is okay to erase items yielded by the iterator.
-                    dyn_strings.erase(bucket);
-                }
-            }
+        let mut strings = self.0 .0.borrow_mut();
+        let hash = str_hash(s);
+        if let Some(&(ptr, _)) = strings.find(hash, |&(ptr, _)| string(ptr) == s) {
+            return string(ptr);
         }
 
-        // SAFETY: We are going to modify the dyn_strings table, so call the write barrier.
-        Gc::write(mc, self.0);
+        let new = String::from_slice(mc, s);
+        strings.insert_unique(hash, (Gc::as_ptr(new.into_inner()), hash), |&(_, h)| h);
+        new
+    }
 
-        let s = String::from_slice(mc, s);
-        dyn_strings.insert(
-            s.stored_hash(),
-            (Gc::downgrade(s.into_inner()), s.stored_hash()),
-            |(_, hash)| *hash,
-        );
-
-        s
+    fn forget_dead(self, fc: &Finalization<'gc>) {
+        self.0 .0.borrow_mut().retain(|&mut (ptr, _)| {
+            // SAFETY: See `DynStrings`.
+            !Gc::is_dead(fc, unsafe { Gc::from_ptr(ptr) })
+        });
     }
 }
 
@@ -294,11 +281,13 @@ struct InternedStaticStrings<'gc>(
     Gc<
         'gc,
         RefLock<
-            HashMap<
-                Static<*const [u8]>,
-                String<'gc>,
-                BuildHasherDefault<AHasher>,
-                MetricsAlloc<'gc>,
+            Traced<
+                HashMap<
+                    Static<*const [u8]>,
+                    String<'gc>,
+                    BuildHasherDefault<AHasher>,
+                    MetricsAlloc<'gc>,
+                >,
             >,
         >,
     >,
@@ -306,13 +295,8 @@ struct InternedStaticStrings<'gc>(
 
 impl<'gc> InternedStaticStrings<'gc> {
     fn new(mc: &Mutation<'gc>) -> Self {
-        Self(Gc::new(
-            mc,
-            RefLock::new(HashMap::with_hasher_in(
-                BuildHasherDefault::default(),
-                MetricsAlloc::new(mc),
-            )),
-        ))
+        let strings = HashMap::with_hasher_in(BuildHasherDefault::default(), MetricsAlloc::new(mc));
+        Self(memory::alloc(mc, RefLock::new(strings.into())))
     }
 
     fn intern(self, mc: &Mutation<'gc>, s: &'static [u8]) -> String<'gc> {
@@ -347,11 +331,18 @@ pub struct InternedStringSet<'gc> {
 }
 
 impl<'gc> InternedStringSet<'gc> {
-    pub fn new(mc: &Mutation<'gc>) -> InternedStringSet<'gc> {
+    // The caller must see to it that `forget_dead` runs before every sweep.
+    pub(crate) fn new(mc: &Mutation<'gc>) -> InternedStringSet<'gc> {
         InternedStringSet {
             dyn_strings: InternedDynStrings::new(mc),
             static_strings: InternedStaticStrings::new(mc),
         }
+    }
+
+    /// Drop the dead strings from the set. The arena must be fully marked, and must begin to sweep
+    /// before it is next mutated.
+    pub(crate) fn forget_dead(self, fc: &Finalization<'gc>) {
+        self.dyn_strings.forget_dead(fc);
     }
 
     pub fn intern(self, mc: &Mutation<'gc>, s: &[u8]) -> String<'gc> {

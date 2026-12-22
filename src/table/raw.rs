@@ -1,11 +1,14 @@
-use std::{fmt, hash::Hash, i64, mem};
+use std::{fmt, hash::Hash, mem};
 
 use allocator_api2::vec;
-use gc_arena::{allocator_api::MetricsAlloc, Collect, Gc, Mutation};
-use hashbrown::{hash_map, HashMap};
+use gc_arena::{Collect, Gc, Mutation};
+use hashbrown::HashTable;
 use thiserror::Error;
 
-use crate::{Callback, Closure, Function, String, Table, Thread, UserData, Value};
+use crate::{
+    memory::{MetricsAlloc, Traced},
+    Callback, Closure, Function, String, Table, Thread, UserData, Value,
+};
 
 #[derive(Debug, Copy, Clone, Error)]
 pub enum InvalidTableKey {
@@ -34,10 +37,8 @@ pub enum NextValue<'gc> {
 #[derive(Collect)]
 #[collect(no_drop)]
 pub struct RawTable<'gc> {
-    array: vec::Vec<Value<'gc>, MetricsAlloc<'gc>>,
-    // TODO: It would be safer to use `hashbrown::HashTable` and access the inner raw table when
-    // necessary, but `HashTable` does not allow access to the inner raw table yet.
-    map: HashMap<Key<'gc>, Value<'gc>, (), MetricsAlloc<'gc>>,
+    array: Traced<vec::Vec<Value<'gc>, MetricsAlloc<'gc>>>,
+    map: Traced<HashTable<(Key<'gc>, Value<'gc>), MetricsAlloc<'gc>>>,
     #[collect(require_static)]
     hash_builder: ahash::random_state::RandomState,
 }
@@ -78,13 +79,13 @@ impl<'gc> RawTable<'gc> {
         let mut array = vec::Vec::new_in(MetricsAlloc::new(mc));
         array.resize(array_capacity, Value::Nil);
 
-        let map = HashMap::with_capacity_and_hasher_in(map_capacity, (), MetricsAlloc::new(mc));
+        let map = HashTable::with_capacity_in(map_capacity, MetricsAlloc::new(mc));
 
         let hash_builder = ahash::random_state::RandomState::new();
 
         Self {
-            array,
-            map,
+            array: array.into(),
+            map: map.into(),
             hash_builder,
         }
     }
@@ -97,18 +98,16 @@ impl<'gc> RawTable<'gc> {
         }
 
         if let Ok(key) = CanonicalKey::new(key) {
-            if let Some((_, v)) = self
-                .map
-                .raw_entry()
-                .from_hash(self.hash_builder.hash_one(key), |k| k.eq(key))
-            {
-                *v
-            } else {
-                Value::Nil
-            }
+            self.find(key).unwrap_or_default()
         } else {
             Value::Nil
         }
+    }
+
+    fn find(&self, key: CanonicalKey<'gc>) -> Option<Value<'gc>> {
+        self.map
+            .find(self.hash_builder.hash_one(key), |(k, _)| k.eq(key))
+            .map(|&(_, v)| v)
     }
 
     pub fn set(
@@ -131,12 +130,7 @@ impl<'gc> RawTable<'gc> {
         // If the value is nil then we are removing from the map part, which cannot fail.
         if value.is_nil() {
             return Ok(
-                if let hash_map::RawEntryMut::Occupied(mut occupied) = self
-                    .map
-                    .raw_entry_mut()
-                    .from_hash(hash, |k| k.eq(table_key))
-                {
-                    let (k, v) = occupied.get_key_value_mut();
+                if let Some((k, v)) = self.map.find_mut(hash, |(k, _)| k.eq(table_key)) {
                     if let Some(dead) = k.kill() {
                         *k = dead;
                     }
@@ -149,18 +143,13 @@ impl<'gc> RawTable<'gc> {
 
         // If there is an existing entry in the map part, replace it, otherwise try to fit a new
         // entry.
-        let raw_map = self.map.raw_table_mut();
-        if let Some(bucket) = raw_map.find(hash, |(k, _)| k.eq(table_key)) {
-            let (k, v) = unsafe { bucket.as_mut() };
+        if let Some((k, v)) = self.map.find_mut(hash, |(k, _)| k.eq(table_key)) {
             if k.is_dead_key() {
                 // Resurrect the key if it is dead.
                 *k = Key::Live(table_key);
             }
             return Ok(mem::replace(v, value));
-        } else if raw_map
-            .try_insert_no_grow(hash, (Key::Live(table_key), value))
-            .is_ok()
-        {
+        } else if self.insert_no_grow(hash, table_key, value) {
             return Ok(Value::Nil);
         }
 
@@ -188,7 +177,7 @@ impl<'gc> RawTable<'gc> {
                 }
             }
 
-            for (&key, &value) in &self.map {
+            for &(key, value) in self.map.iter() {
                 if !value.is_nil() {
                     if let Some(i) = to_array_index(
                         key.live_key()
@@ -238,12 +227,22 @@ impl<'gc> RawTable<'gc> {
         self.reserve_map(self.map.len().max(1));
 
         // Now we can insert the new key value pair
-        self.map
-            .raw_table_mut()
-            .try_insert_no_grow(hash, (Key::Live(table_key), value))
-            .unwrap();
+        let inserted = self.insert_no_grow(hash, table_key, value);
+        assert!(inserted, "map was just grown");
 
         Ok(Value::Nil)
+    }
+
+    // Insert a key that is not in the map, if there is room for it. Growing has to go through
+    // `reserve_map`, because a dead key cannot be hashed again.
+    fn insert_no_grow(&mut self, hash: u64, key: CanonicalKey<'gc>, value: Value<'gc>) -> bool {
+        if self.map.len() == self.map.capacity() {
+            return false;
+        }
+        self.map.insert_unique(hash, (Key::Live(key), value), |_| {
+            unreachable!("the map has room")
+        });
+        true
     }
 
     /// Returns a 'border' for this table.
@@ -279,13 +278,8 @@ impl<'gc> RawTable<'gc> {
             let min = array_len;
             let mut max = array_len.checked_add(1).unwrap();
             while self
-                .map
-                .raw_entry()
-                .from_hash(
-                    self.hash_builder.hash_one(CanonicalKey::Integer(max)),
-                    |k| k.eq(CanonicalKey::Integer(max)),
-                )
-                .is_some_and(|(_, v)| !v.is_nil())
+                .find(CanonicalKey::Integer(max))
+                .is_some_and(|v| !v.is_nil())
             {
                 if max == i64::MAX {
                     // If we can't find a nil entry by doubling, then the table is pathological. We
@@ -302,15 +296,8 @@ impl<'gc> RawTable<'gc> {
 
             // We have found a max where table[max] == nil, so we can now binary search
             binary_search(min, max, |i| {
-                match self
-                    .map
-                    .raw_entry()
-                    .from_hash(self.hash_builder.hash_one(CanonicalKey::Integer(i)), |k| {
-                        k.eq(CanonicalKey::Integer(i))
-                    }) {
-                    Some((_, v)) => v.is_nil(),
-                    None => true,
-                }
+                self.find(CanonicalKey::Integer(i))
+                    .is_none_or(|v| v.is_nil())
             })
         }
     }
@@ -336,8 +323,6 @@ impl<'gc> RawTable<'gc> {
             None
         };
 
-        let raw_table = self.map.raw_table();
-
         // If `start_index` is set, then we search the array portion past `start_index` for any
         // non-nil values, otherwise we return the first entry with a non-nil value in the map
         // portion (which always follows the array portion in our iteration order).
@@ -351,54 +336,33 @@ impl<'gc> RawTable<'gc> {
                 }
             }
 
-            unsafe {
-                for bucket_index in 0..raw_table.buckets() {
-                    if raw_table.is_bucket_full(bucket_index) {
-                        let (key, value) = *raw_table.bucket(bucket_index).as_ref();
-                        if !value.is_nil() {
-                            return NextValue::Found {
-                                key: key
-                                    .live_key()
-                                    .expect("dead keys must have e values")
-                                    .to_value(),
-                                value,
-                            };
-                        }
-                    }
-                }
-            }
-
-            return NextValue::Last;
+            return self.next_in_map(0);
         }
 
         // Otherwise, if we were given a key present in the map portion, we return the key following
         // it in bucket order.
         if let Ok(table_key) = CanonicalKey::new(key) {
-            if let Some(bucket) = raw_table.find(self.hash_builder.hash_one(table_key), |(k, _)| {
-                k.eq(table_key)
-            }) {
-                unsafe {
-                    let bucket_index = raw_table.bucket_index(&bucket);
-                    for i in bucket_index + 1..raw_table.buckets() {
-                        if raw_table.is_bucket_full(i) {
-                            let (key, value) = *raw_table.bucket(i).as_ref();
-                            if !value.is_nil() {
-                                return NextValue::Found {
-                                    key: key
-                                        .live_key()
-                                        .expect("dead keys must have Nil values")
-                                        .to_value(),
-                                    value,
-                                };
-                            }
-                        }
-                    }
-                }
-                return NextValue::Last;
+            let hash = self.hash_builder.hash_one(table_key);
+            if let Some(bucket) = self.map.find_bucket_index(hash, |(k, _)| k.eq(table_key)) {
+                return self.next_in_map(bucket + 1);
             }
         }
 
         NextValue::NotFound
+    }
+
+    // The first non-nil entry of the map part, in bucket order from `bucket`.
+    fn next_in_map(&self, bucket: usize) -> NextValue<'gc> {
+        (bucket..self.map.num_buckets())
+            .filter_map(|i| self.map.get_bucket(i))
+            .find(|(_, value)| !value.is_nil())
+            .map_or(NextValue::Last, |&(key, value)| NextValue::Found {
+                key: key
+                    .live_key()
+                    .expect("dead keys must have Nil values")
+                    .to_value(),
+                value,
+            })
     }
 
     /// Return the array part of the table as a slice.
@@ -439,10 +403,11 @@ impl<'gc> RawTable<'gc> {
     /// this may move elements from the map part of the table into the array part.
     pub fn grow_array(&mut self, additional: usize) {
         self.array.reserve(additional);
-        self.array.resize(self.array.capacity(), Value::Nil);
+        let capacity = self.array.capacity();
+        self.array.resize(capacity, Value::Nil);
 
         // We need to take any newly valid array keys from the map part.
-        self.map.retain(|k, v| {
+        self.map.retain(|&mut (k, v)| {
             if v.is_nil() {
                 // If our entry is dead, remove it.
                 return false;
@@ -454,7 +419,7 @@ impl<'gc> RawTable<'gc> {
             // the array portion.
             if let Some(i) = to_array_index(key.to_value()) {
                 if i < self.array.len() {
-                    self.array[i] = *v;
+                    self.array[i] = v;
                     return false;
                 }
             }
@@ -467,9 +432,9 @@ impl<'gc> RawTable<'gc> {
     pub fn reserve_map(&mut self, additional: usize) {
         if additional > self.map.capacity() - self.map.len() {
             // We always filter out all dead keys when growing the map.
-            self.map.retain(|_, v| !v.is_nil());
+            self.map.retain(|(_, v)| !v.is_nil());
 
-            self.map.raw_table_mut().reserve(additional, |(key, _)| {
+            self.map.reserve(additional, |(key, _)| {
                 self.hash_builder.hash_one(
                     key.live_key()
                         .expect("all keys must be live when table is grown"),

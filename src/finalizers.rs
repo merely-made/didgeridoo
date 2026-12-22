@@ -1,20 +1,25 @@
-use gc_arena::{lock::RefLock, Collect, Finalization, Gc, GcWeak, Mutation};
+use std::cell::RefCell;
 
-use crate::{thread::ThreadInner, Thread};
+use gc_arena::{Collect, Finalization, Gc, Mutation};
+
+use crate::{memory, thread::ThreadInner, Thread};
 
 #[derive(Copy, Clone, Collect)]
 #[collect(no_drop)]
-pub struct Finalizers<'gc>(Gc<'gc, RefLock<FinalizersState<'gc>>>);
+pub struct Finalizers<'gc>(Gc<'gc, FinalizersState<'gc>>);
 
 impl<'gc> Finalizers<'gc> {
-    const THREAD_ERR: &'static str = "thread finalization was missed";
-
     pub(crate) fn new(mc: &Mutation<'gc>) -> Self {
-        Finalizers(Gc::new(mc, RefLock::default()))
+        Finalizers(memory::alloc(
+            mc,
+            FinalizersState {
+                threads: RefCell::default(),
+            },
+        ))
     }
 
-    pub(crate) fn register_thread(&self, mc: &Mutation<'gc>, ptr: Gc<'gc, ThreadInner<'gc>>) {
-        self.0.borrow_mut(mc).threads.push(Gc::downgrade(ptr));
+    pub(crate) fn register_thread(&self, ptr: Gc<'gc, ThreadInner<'gc>>) {
+        self.0.threads.borrow_mut().push(Gc::as_ptr(ptr));
     }
 
     /// First stage of two-stage finalization.
@@ -22,9 +27,9 @@ impl<'gc> Finalizers<'gc> {
     /// This stage can cause resurrection, so the arena must be *fully re-marked* before stage two
     /// (`Finalizers::finalize`).
     pub(crate) fn prepare(&self, fc: &Finalization<'gc>) {
-        let state = self.0.borrow();
-        for &ptr in &state.threads {
-            let thread = Thread::from_inner(ptr.upgrade(fc).expect(Self::THREAD_ERR));
+        for &ptr in self.0.threads.borrow().iter() {
+            // SAFETY: See `FinalizersState`.
+            let thread = Thread::from_inner(unsafe { Gc::from_ptr(ptr) });
             thread.resurrect_live_upvalues(fc).unwrap();
         }
     }
@@ -37,9 +42,9 @@ impl<'gc> Finalizers<'gc> {
     /// The arena must *immediately* transition to `CollectionPhase::Collecting` afterwards to not
     /// miss any finalizers.
     pub(crate) fn finalize(&self, fc: &Finalization<'gc>) {
-        let mut state = self.0.borrow_mut(fc);
-        state.threads.retain(|&ptr| {
-            let ptr = ptr.upgrade(fc).expect(Self::THREAD_ERR);
+        self.0.threads.borrow_mut().retain(|&ptr| {
+            // SAFETY: See `FinalizersState`.
+            let ptr = unsafe { Gc::from_ptr(ptr) };
             if Gc::is_dead(fc, ptr) {
                 Thread::from_inner(ptr).reset(fc).unwrap();
                 false
@@ -50,8 +55,14 @@ impl<'gc> Finalizers<'gc> {
     }
 }
 
-#[derive(Default, Collect)]
-#[collect(no_drop)]
+// Threads are held by address and not kept alive. `Lua` calls `Finalizers::finalize` between the
+// end of marking and the start of every sweep, so a thread leaves the list before it is freed, and
+// every address in it is good.
 struct FinalizersState<'gc> {
-    threads: Vec<GcWeak<'gc, ThreadInner<'gc>>>,
+    threads: RefCell<Vec<*const ThreadInner<'gc>>>,
+}
+
+// SAFETY: There is no `Gc` or `GcWeak` in the list, as above.
+unsafe impl<'gc> Collect<'gc> for FinalizersState<'gc> {
+    const NEEDS_TRACE: bool = false;
 }

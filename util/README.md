@@ -1,3 +1,8 @@
+**didgeridoo-util** is the helper crate of
+[didgeridoo](https://github.com/merely-made/didgeridoo), a fork of
+[piccolo](https://github.com/kyren/piccolo). The rest of this file is
+upstream's.
+
 ## piccolo-util - Helper crate that makes using the `piccolo` crate easier.
 
 This crate is not necessary to use `piccolo`, and is a place for things that are
