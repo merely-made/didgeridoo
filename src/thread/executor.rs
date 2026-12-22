@@ -6,7 +6,7 @@ use thiserror::Error;
 
 use crate::{
     compiler::{FunctionRef, LineNumber},
-    memory::{self, MetricsAlloc, Traced},
+    memory::{MetricsAlloc, Share, Traced},
     thread::BadThreadMode,
     CallbackReturn, Context, Error, FromMultiValue, Fuel, Function, IntoMultiValue, SequencePoll,
     Stack, String, Thread, ThreadMode, Variadic,
@@ -44,6 +44,7 @@ pub struct BadExecutorMode {
 #[collect(no_drop)]
 pub struct ExecutorState<'gc> {
     thread_stack: Traced<vec::Vec<Thread<'gc>, MetricsAlloc<'gc>>>,
+    _share: Share,
 }
 
 pub type ExecutorInner<'gc> = RefLock<ExecutorState<'gc>>;
@@ -100,10 +101,11 @@ impl<'gc> Executor<'gc> {
     /// If the provided thread is in [`ThreadMode::Waiting`] or [`ThreadMode::Running`], then this
     /// will return `Err(BadThreadMode)`.
     pub fn run(mc: &Mutation<'gc>, thread: Thread<'gc>) -> Result<Self, BadThreadMode> {
-        let executor = Executor(memory::alloc(
+        let executor = Executor(Gc::new(
             mc,
             RefLock::new(ExecutorState {
                 thread_stack: vec::Vec::new_in(MetricsAlloc::new(mc)).into(),
+                _share: Share::of_box::<ExecutorInner>(mc),
             }),
         ));
         executor.reset(mc, thread)?;

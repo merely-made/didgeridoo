@@ -108,6 +108,31 @@ fn garbage_is_collected_and_uncounted() {
 }
 
 #[test]
+fn a_dead_string_counts_its_box_until_it_is_freed() {
+    const STRINGS: usize = 1000;
+
+    let mut lua = Lua::core();
+    lua.gc_collect();
+    lua.gc_collect();
+    let (held_before, counted_before) = (held(), lua.total_memory());
+
+    lua.enter(|ctx| {
+        for i in 0..STRINGS {
+            ctx.intern(i.to_string().as_bytes());
+        }
+    });
+    let mut counts = [0; 2];
+    for count in &mut counts {
+        lua.gc_collect();
+        *count = lua.total_memory();
+        let gap = (held() - held_before) - (*count as isize - counted_before as isize);
+        assert!(gap.abs() <= UNCOUNTED, "{gap} bytes uncounted");
+    }
+    // The first collection drops the strings, and the second frees their boxes.
+    assert!(counts[0] - counts[1] >= STRINGS * size_of::<[usize; 2]>());
+}
+
+#[test]
 fn a_dropped_state_gives_everything_back() {
     // The first state also sets up the hasher's keys, which live as long as the program.
     drop(Lua::full());

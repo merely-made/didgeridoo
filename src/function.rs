@@ -3,8 +3,9 @@ use std::pin::Pin;
 use gc_arena::{Collect, Gc, Mutation};
 
 use crate::{
-    memory, BoxSequence, Callback, CallbackReturn, Closure, Context, Error, Execution,
-    IntoMultiValue, Sequence, SequencePoll, Stack,
+    memory::{self, Counted},
+    BoxSequence, Callback, CallbackReturn, Closure, Context, Error, Execution, IntoMultiValue,
+    Sequence, SequencePoll, Stack,
 };
 
 /// Any callable Lua value (either a [`Closure`] or a [`Callback`]).
@@ -40,7 +41,7 @@ impl<'gc> Function<'gc> {
     {
         #[derive(Collect)]
         #[collect(no_drop)]
-        struct Compose<'gc, I: 'gc>(Gc<'gc, I>, usize);
+        struct Compose<'gc, I: 'gc>(Gc<'gc, Counted<I>>, usize);
 
         impl<'gc, I> Sequence<'gc> for Compose<'gc, I>
         where
@@ -53,7 +54,7 @@ impl<'gc> Function<'gc> {
                 _: Stack<'gc, '_>,
             ) -> Result<SequencePoll<'gc>, Error<'gc>> {
                 let this = self.get_mut();
-                let fns = (*this.0).as_ref();
+                let fns = (**this.0).as_ref();
                 let function = fns[this.1];
                 this.1 += 1;
                 if this.1 == fns.len() {
@@ -71,7 +72,7 @@ impl<'gc> Function<'gc> {
             mc,
             memory::alloc(mc, functions),
             |functions, ctx, _, _| {
-                if (**functions).as_ref().is_empty() {
+                if (***functions).as_ref().is_empty() {
                     Ok(CallbackReturn::Return)
                 } else {
                     Ok(CallbackReturn::Sequence(BoxSequence::new(

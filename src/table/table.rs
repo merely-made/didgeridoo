@@ -6,7 +6,7 @@ use std::{
 
 use gc_arena::{lock::RefLock, Collect, Gc, Mutation};
 
-use crate::{memory, Context, FromValue, IntoValue, TypeError, Value};
+use crate::{memory::Share, Context, FromValue, IntoValue, TypeError, Value};
 
 use super::raw::{InvalidTableKey, NextValue, RawTable};
 
@@ -60,11 +60,12 @@ impl<'gc> Table<'gc> {
         raw_table: RawTable<'gc>,
         metatable: Option<Table<'gc>>,
     ) -> Table<'gc> {
-        Self(memory::alloc(
+        Self(Gc::new(
             mc,
             RefLock::new(TableState {
                 raw_table,
                 metatable,
+                _share: Share::of_box::<TableInner>(mc),
             }),
         ))
     }
@@ -216,6 +217,7 @@ impl<'gc> IntoIterator for Table<'gc> {
 pub struct TableState<'gc> {
     pub raw_table: RawTable<'gc>,
     pub metatable: Option<Table<'gc>>,
+    _share: Share,
 }
 
 impl<'gc> fmt::Debug for TableState<'gc> {

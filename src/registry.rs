@@ -6,7 +6,7 @@ use hashbrown::{hash_map, HashMap};
 
 use crate::{
     any::Any,
-    memory::{self, MetricsAlloc, Traced},
+    memory::{self, Counted, MetricsAlloc, Traced},
     stash::{Fetchable, Stashable},
     Context,
 };
@@ -35,7 +35,7 @@ type Singletons<'gc> =
 #[collect(no_drop)]
 pub struct Registry<'gc> {
     roots: DynamicRootSet<'gc>,
-    singletons: Gc<'gc, RefLock<Singletons<'gc>>>,
+    singletons: Gc<'gc, Counted<RefLock<Singletons<'gc>>>>,
 }
 
 impl<'gc> Registry<'gc> {
@@ -58,7 +58,7 @@ impl<'gc> Registry<'gc> {
         S: for<'a> Rootable<'a> + 'static,
         Root<'gc, S>: Sized + Singleton<'gc> + Collect<'gc>,
     {
-        let mut singletons = self.singletons.borrow_mut(&ctx);
+        let mut singletons = Counted::write(&ctx, self.singletons).unlock().borrow_mut();
         match singletons.entry(TypeId::of::<S>()) {
             hash_map::Entry::Occupied(occupied) => occupied.get().downcast::<S>().unwrap(),
             hash_map::Entry::Vacant(vacant) => {

@@ -9,7 +9,7 @@ use gc_arena::{
 
 use crate::{
     finalizers::Finalizers,
-    memory::{self, Ledger, Visit},
+    memory::{self, Counted, Ledger, Visit},
     stash::{Fetchable, Stashable},
     stdlib::{load_base, load_coroutine, load_io, load_math, load_string, load_table, load_utf8},
     string::InternedStringSet,
@@ -77,7 +77,7 @@ impl<'gc> Context<'gc> {
     }
 
     /// Allocate a value in the state's heap, counted against its memory. Calls [`memory::alloc`].
-    pub fn alloc<T: Collect<'gc> + 'gc>(self, value: T) -> Gc<'gc, T> {
+    pub fn alloc<T: Collect<'gc> + 'gc>(self, value: T) -> Gc<'gc, Counted<T>> {
         memory::alloc(&self, value)
     }
 
@@ -94,7 +94,9 @@ impl<'gc> Context<'gc> {
 
     /// Sets [`Context::max_string_bytes`]. Strings the embedder interns itself are not checked.
     pub fn set_max_string_bytes(self, bytes: usize) {
-        self.state.max_string_bytes.set(&self, bytes);
+        Counted::write(&self, self.state.max_string_bytes)
+            .unlock()
+            .set(bytes);
     }
 
     // Calls `ctx.globals().get(key)`
@@ -165,16 +167,16 @@ impl Default for Lua {
     }
 }
 
+// `gc-arena`'s own minimum sleep suits a state with the stdlib loaded. A state with a few dozen
+// objects would sleep through many times its size in large strings.
+const PACING: Pacing = Pacing {
+    min_sleep: 32,
+    ..Pacing::DEFAULT
+};
+
 impl Lua {
     /// Create a new `Lua` instance with no parts of the stdlib loaded.
     pub fn empty() -> Self {
-        // `gc-arena`'s own minimum suits a state with the stdlib loaded. A state with a few dozen
-        // objects would sleep through many times its size in large strings.
-        const PACING: Pacing = Pacing {
-            min_sleep: 32,
-            ..Pacing::DEFAULT
-        };
-
         let ledger = Ledger::default();
         let arena =
             Arena::<Rootable![State<'_>]>::new(|mc| memory::within(mc, &ledger, || State::new(mc)));
@@ -244,6 +246,7 @@ impl Lua {
         }
 
         self.arena.finish_cycle();
+        self.ledger.swept(self.arena.metrics(), &PACING);
         assert!(self.arena.collection_phase() == CollectionPhase::Sleeping);
     }
 
@@ -281,6 +284,9 @@ impl Lua {
                 // Not `collect_debt`, which can run on through the next mark phase and miss the
                 // finalizers.
                 self.arena.cycle_debt();
+                if self.arena.collection_phase() == CollectionPhase::Sleeping {
+                    ledger.swept(self.arena.metrics(), &PACING);
+                }
             } else {
                 if let Some(marked) = self.arena.mark_debt() {
                     marked.finalize(|fc, root| {
@@ -344,7 +350,7 @@ struct State<'gc> {
     registry: Registry<'gc>,
     strings: InternedStringSet<'gc>,
     finalizers: Finalizers<'gc>,
-    max_string_bytes: Gc<'gc, Lock<usize>>,
+    max_string_bytes: Gc<'gc, Counted<Lock<usize>>>,
 }
 
 impl<'gc> State<'gc> {
@@ -359,8 +365,7 @@ impl<'gc> State<'gc> {
     }
 
     /// Let go of everything that is about to be freed. The arena must be fully marked, and must begin
-    /// to sweep before it is next mutated: threads and interned strings are held by address, on the
-    /// promise that this runs before every sweep.
+    /// to sweep before it is next mutated.
     fn finalize(&self, fc: &Finalization<'gc>, ledger: &Ledger) {
         memory::within(fc, ledger, || {
             self.finalizers.finalize(fc);

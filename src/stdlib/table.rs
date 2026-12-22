@@ -8,7 +8,7 @@ use crate::{
     async_callback::{AsyncSequence, Locals},
     async_sequence,
     fuel::count_fuel,
-    memory,
+    memory::Share,
     meta_ops::{self, concat_separated, ConcatMetaResult, MetaResult},
     table::RawTable,
     BoxSequence, Callback, CallbackReturn, Closure, Context, Error, Execution, Function, IntoValue,
@@ -110,8 +110,20 @@ pub fn load_table<'gc>(ctx: Context<'gc>) {
 
     table.set_field(ctx, "insert", Callback::from_fn(&ctx, table_insert_impl));
 
-    lazy_lua(ctx, table, "sort", "table/sort.lua", include_str!("table/sort.lua"));
-    lazy_lua(ctx, table, "move", "table/move.lua", include_str!("table/move.lua"));
+    lazy_lua(
+        ctx,
+        table,
+        "sort",
+        "table/sort.lua",
+        include_str!("table/sort.lua"),
+    );
+    lazy_lua(
+        ctx,
+        table,
+        "move",
+        "table/move.lua",
+        include_str!("table/move.lua"),
+    );
 
     ctx.set_global("table", table);
 }
@@ -123,6 +135,7 @@ struct LazyLua<'gc> {
     // The placeholder itself, so a user's own replacement is never overwritten.
     me: Lock<Option<Callback<'gc>>>,
     compiled: Lock<Option<Function<'gc>>>,
+    _share: Share,
 }
 
 // Registers a native placeholder under `name` that compiles `src` on its first call,
@@ -134,12 +147,13 @@ fn lazy_lua<'gc>(
     chunk: &'static str,
     src: &'static str,
 ) {
-    let lazy = memory::alloc(
+    let lazy = Gc::new(
         &ctx,
         LazyLua {
             table,
             me: Lock::new(None),
             compiled: Lock::new(None),
+            _share: Share::of_box::<LazyLua>(&ctx),
         },
     );
     let cb = Callback::from_fn_with(&ctx, lazy, move |lazy, ctx, _, _| {

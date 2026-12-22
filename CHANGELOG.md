@@ -1,3 +1,17 @@
+## [Unreleased]
+
+* The count of a state's memory no longer needs `unsafe` pointer casts, and
+  interned strings and threads are held by `GcWeak` instead of by address:
+  * `Context::alloc` and `memory::alloc` return `Gc<Counted<T>>`. It derefs to
+    `T`; to write, `p.borrow_mut(&ctx)` on a `Gc<RefLock<T>>` becomes
+    `Counted::write(&ctx, p).unlock().borrow_mut()`.
+  * `UpValueInner` is a struct, and `StringInner` is not `Copy`. `TableState`
+    and `FunctionPrototype` have a private field, so only their constructors make
+    them.
+  * The box of a dead interned string or thread is freed in the collection after
+    the one that finds it. It counts as held until then, and brings that
+    collection forward.
+
 ## [0.4.0]
 
 The first release under this name, and the first of the fork. It begins at

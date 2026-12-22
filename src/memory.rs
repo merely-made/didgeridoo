@@ -1,7 +1,7 @@
 //! The bytes a Lua state holds, counted by the state itself.
 //!
 //! `gc-arena` counts live `Gc` pointers, not bytes, so each [`Lua`](crate::Lua) keeps its own
-//! ledger. A value allocated with [`alloc`] counts its box; a buffer allocated with
+//! ledger. A value counts its box with the [`Share`] it carries; a buffer allocated with
 //! [`MetricsAlloc`] counts itself. Both subtract what they added when they are freed.
 //!
 //! Everything that allocates takes a `&Mutation`, so that is what finds the ledger: a `Lua`
@@ -10,7 +10,7 @@
 
 use std::{
     alloc::Layout,
-    cell::Cell,
+    cell::{Cell, RefCell},
     fmt,
     hash::Hash,
     marker::PhantomData,
@@ -23,53 +23,80 @@ use allocator_api2::{
     alloc::{AllocError, Allocator, Global},
     boxed, vec,
 };
-use gc_arena::{collect::Trace, metrics::Metrics, Collect, Gc, Mutation};
+use gc_arena::{
+    barrier::{self, Write},
+    collect::Trace,
+    metrics::{Metrics, Pacing},
+    Collect, Gc, Mutation,
+};
 use hashbrown::{HashMap, HashTable};
 
 /// A running total of bytes, shared by everything that adds to it.
 #[derive(Clone, Default)]
-pub(crate) struct Ledger(Rc<Cell<usize>>);
+pub(crate) struct Ledger(Rc<Totals>);
+
+#[derive(Default)]
+struct Totals {
+    bytes: Cell<usize>,
+    /// Husks of the values that this cycle's sweep drops.
+    leaving: Cell<Husks>,
+    /// Husks that the last sweep left, which this cycle's sweep frees.
+    left: Cell<Husks>,
+}
+
+/// Boxes that outlive their values. A dead value's box stays allocated for one more cycle if a
+/// `GcWeak` to it was traced in the cycle that found it dead.
+#[derive(Copy, Clone, Default)]
+struct Husks {
+    count: usize,
+    bytes: usize,
+}
 
 impl Ledger {
     pub(crate) fn bytes(&self) -> usize {
-        self.0.get()
+        self.0.bytes.get()
     }
 
     pub(crate) fn add(&self, bytes: usize) {
-        self.0.set(self.0.get().saturating_add(bytes));
+        self.0.bytes.set(self.bytes().saturating_add(bytes));
     }
 
     pub(crate) fn sub(&self, bytes: usize) {
-        debug_assert!(self.0.get() >= bytes, "more bytes freed than were counted");
-        self.0.set(self.0.get().saturating_sub(bytes));
+        debug_assert!(self.bytes() >= bytes, "more bytes freed than were counted");
+        self.0.bytes.set(self.bytes().saturating_sub(bytes));
+    }
+
+    /// Settle up after a sweep, before the state is next entered.
+    ///
+    /// `gc-arena` sleeps until the state has made some share of the `Gc`s it kept. It kept the
+    /// husks, which are garbage already made, so take them out of the share and off the wait.
+    pub(crate) fn swept(&self, metrics: &Metrics, pacing: &Pacing) {
+        let husks = self.0.leaving.take();
+        self.sub(self.0.left.replace(husks).bytes);
+
+        let sleep = |gcs: usize| (gcs as f64 * pacing.sleep_factor).max(pacing.min_sleep as f64);
+        let kept = metrics.total_gc_count();
+        let wait = sleep(kept.saturating_sub(husks.count)) - husks.count as f64;
+        metrics.adjust_debt(sleep(kept) - wait.max(0.0));
     }
 
     /// The ledger of the `Lua` that `mc` belongs to.
     pub(crate) fn of(mc: &Mutation<'_>) -> Self {
         let mutation = address(mc);
-        let mut at = ENTERED.with(Cell::get);
-        while !at.is_null() {
-            // SAFETY: `within` keeps every linked `Entered` on its stack frame, and unlinks it
-            // before that frame goes, unwinding included.
-            let entered = unsafe { &*at };
-            if entered.mutation == mutation {
-                return entered.ledger.clone();
+        ENTERED.with_borrow(|entered| {
+            let mut states = entered.iter().rev();
+            match states.find(|(at, _)| *at == mutation) {
+                Some((_, ledger)) => ledger.clone(),
+                None => Self::default(),
             }
-            at = entered.outer;
-        }
-        Self::default()
+        })
     }
 }
 
-/// A state being entered on this thread. States nest when a callback enters another `Lua`.
-struct Entered {
-    mutation: *const (),
-    ledger: Ledger,
-    outer: *const Entered,
-}
-
 thread_local! {
-    static ENTERED: Cell<*const Entered> = const { Cell::new(ptr::null()) };
+    /// The states being entered on this thread, innermost last. They nest when a callback enters
+    /// another `Lua`.
+    static ENTERED: RefCell<Vec<(*const (), Ledger)>> = const { RefCell::new(Vec::new()) };
 }
 
 fn address(mc: &Mutation<'_>) -> *const () {
@@ -78,22 +105,16 @@ fn address(mc: &Mutation<'_>) -> *const () {
 
 /// Run `f` with `ledger` as the one that allocations through `mc` count in.
 pub(crate) fn within<R>(mc: &Mutation<'_>, ledger: &Ledger, f: impl FnOnce() -> R) -> R {
-    struct Leave(*const Entered);
+    struct Leave;
 
     impl Drop for Leave {
         fn drop(&mut self) {
-            ENTERED.with(|e| e.set(self.0));
+            ENTERED.with_borrow_mut(Vec::pop);
         }
     }
 
-    let entered = Entered {
-        mutation: address(mc),
-        ledger: ledger.clone(),
-        outer: ENTERED.with(Cell::get),
-    };
-    ENTERED.with(|e| e.set(&entered));
-    // Declared after `entered`, so dropped before it.
-    let _leave = Leave(entered.outer);
+    ENTERED.with_borrow_mut(|entered| entered.push((address(mc), ledger.clone())));
+    let _leave = Leave;
     f()
 }
 
@@ -102,6 +123,83 @@ pub(crate) const fn box_bytes<T>() -> usize {
     match Layout::new::<[usize; 2]>().extend(Layout::new::<T>()) {
         Ok((layout, _)) => layout.size(),
         Err(_) => panic!("layout too large"),
+    }
+}
+
+/// Bytes that a value counts against its state, given back when it is dropped.
+#[derive(Collect)]
+#[collect(require_static)]
+pub struct Share {
+    ledger: Ledger,
+    bytes: Cell<usize>,
+}
+
+impl Share {
+    pub(crate) fn new(mc: &Mutation<'_>, bytes: usize) -> Self {
+        let ledger = Ledger::of(mc);
+        ledger.add(bytes);
+        Self {
+            ledger,
+            bytes: Cell::new(bytes),
+        }
+    }
+
+    /// The share of a value that holds one, and will be the `T` in a `Gc<T>`.
+    pub(crate) fn of_box<T>(mc: &Mutation<'_>) -> Self {
+        Self::new(mc, box_bytes::<T>())
+    }
+
+    pub(crate) fn bytes(&self) -> usize {
+        self.bytes.get()
+    }
+
+    /// Leave `box_bytes` counted for as long as the box will outlive its value. For a value that
+    /// the coming sweep will drop, and that a traced `GcWeak` points to.
+    pub(crate) fn leave_husk(&self, box_bytes: usize) {
+        self.bytes.set(self.bytes.get() - box_bytes);
+        let leaving = &self.ledger.0.leaving;
+        let Husks { count, bytes } = leaving.get();
+        leaving.set(Husks {
+            count: count + 1,
+            bytes: bytes + box_bytes,
+        });
+    }
+}
+
+impl Drop for Share {
+    fn drop(&mut self) {
+        self.ledger.sub(self.bytes.get());
+    }
+}
+
+impl fmt::Debug for Share {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Share").field(&self.bytes.get()).finish()
+    }
+}
+
+/// A value with the [`Share`] that counts its box. Made by [`alloc`].
+#[derive(Debug, Collect)]
+#[collect(no_drop)]
+pub struct Counted<T> {
+    value: T,
+    _share: Share,
+}
+
+impl<T> Counted<T> {
+    /// The value behind a write barrier, as `Gc::write` gives for a plain `Gc<T>`.
+    ///
+    /// To change a `RefLock`, for example: `Counted::write(&ctx, p).unlock().borrow_mut()`.
+    pub fn write<'gc>(mc: &Mutation<'gc>, this: Gc<'gc, Self>) -> &'gc Write<T> {
+        barrier::field!(Gc::write(mc, this), Counted, value)
+    }
+}
+
+impl<T> Deref for Counted<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.value
     }
 }
 
@@ -114,33 +212,9 @@ pub(crate) const fn box_bytes<T>() -> usize {
 ///
 /// A value that is dead but still held by a `GcWeak` stops counting one collection before its
 /// box is freed.
-pub fn alloc<'gc, T: Collect<'gc> + 'gc>(mc: &Mutation<'gc>, value: T) -> Gc<'gc, T> {
-    #[repr(C)]
-    struct Counted<T> {
-        value: T,
-        ledger: Ledger,
-    }
-
-    // SAFETY: `trace` covers the only field that can hold a `Gc`, and `drop` reads no `Gc`.
-    unsafe impl<'gc, T: Collect<'gc>> Collect<'gc> for Counted<T> {
-        const NEEDS_TRACE: bool = T::NEEDS_TRACE;
-
-        fn trace<C: Trace<'gc>>(&self, cc: &mut C) {
-            cc.trace(&self.value);
-        }
-    }
-
-    impl<T> Drop for Counted<T> {
-        fn drop(&mut self) {
-            self.ledger.sub(box_bytes::<Self>());
-        }
-    }
-
-    let ledger = Ledger::of(mc);
-    ledger.add(box_bytes::<Counted<T>>());
-    let counted = Gc::new(mc, Counted { value, ledger });
-    // SAFETY: `value` is the first field of a `#[repr(C)]` struct.
-    unsafe { Gc::cast::<T>(counted) }
+pub fn alloc<'gc, T: Collect<'gc> + 'gc>(mc: &Mutation<'gc>, value: T) -> Gc<'gc, Counted<T>> {
+    let _share = Share::of_box::<Counted<T>>(mc);
+    Gc::new(mc, Counted { value, _share })
 }
 
 /// An allocator that counts its bytes against the state it was made in.

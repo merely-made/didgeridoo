@@ -10,7 +10,7 @@ use thiserror::Error;
 use crate::{
     closure::{UpValue, UpValueState},
     fuel::count_fuel,
-    memory::{self, MetricsAlloc, Traced},
+    memory::{box_bytes, MetricsAlloc, Share, Traced},
     meta_ops,
     types::{RegisterIndex, VarCount},
     BoxSequence, Callback, Closure, Context, Error, FromMultiValue, Fuel, Function, IntoMultiValue,
@@ -74,15 +74,16 @@ impl<'gc> Hash for Thread<'gc> {
 
 impl<'gc> Thread<'gc> {
     pub fn new(ctx: Context<'gc>) -> Thread<'gc> {
-        let p = memory::alloc(
+        let p = Gc::new(
             &ctx,
             RefLock::new(ThreadState {
                 frames: vec::Vec::new_in(MetricsAlloc::new(&ctx)).into(),
                 stack: vec::Vec::new_in(MetricsAlloc::new(&ctx)).into(),
                 open_upvalues: vec::Vec::new_in(MetricsAlloc::new(&ctx)).into(),
+                share: Share::of_box::<ThreadInner>(&ctx),
             }),
         );
-        ctx.finalizers().register_thread(p);
+        ctx.finalizers().register_thread(&ctx, p);
         Thread(p)
     }
 
@@ -329,9 +330,15 @@ pub struct ThreadState<'gc> {
     pub(super) frames: Traced<vec::Vec<Frame<'gc>, MetricsAlloc<'gc>>>,
     pub(super) stack: Traced<vec::Vec<Value<'gc>, MetricsAlloc<'gc>>>,
     pub(super) open_upvalues: Traced<vec::Vec<UpValue<'gc>, MetricsAlloc<'gc>>>,
+    share: Share,
 }
 
 impl<'gc> ThreadState<'gc> {
+    /// See [`Share::leave_husk`].
+    pub(crate) fn leave_husk(&self) {
+        self.share.leave_husk(box_bytes::<ThreadInner>());
+    }
+
     pub(super) fn mode(&self) -> ThreadMode {
         match self.frames.last() {
             None => {

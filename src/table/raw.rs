@@ -76,10 +76,11 @@ impl<'gc> RawTable<'gc> {
     }
 
     pub fn with_capacity(mc: &Mutation<'gc>, array_capacity: usize, map_capacity: usize) -> Self {
-        let mut array = vec::Vec::new_in(MetricsAlloc::new(mc));
+        let alloc = MetricsAlloc::new(mc);
+        let mut array = vec::Vec::new_in(alloc.clone());
         array.resize(array_capacity, Value::Nil);
 
-        let map = HashTable::with_capacity_in(map_capacity, MetricsAlloc::new(mc));
+        let map = HashTable::with_capacity_in(map_capacity, alloc);
 
         let hash_builder = ahash::random_state::RandomState::new();
 

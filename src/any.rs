@@ -10,7 +10,7 @@ use gc_arena::{
     Collect, Gc, Mutation, Rootable,
 };
 
-use crate::memory;
+use crate::memory::Share;
 
 /// A `Gc` pointer to any type `T: Collect + 'gc` which allows safe downcasting.
 ///
@@ -66,6 +66,7 @@ pub struct AnyInner<M> {
 struct Value<M, V> {
     header: AnyInner<M>,
     value: V,
+    _share: Share,
 }
 
 impl<'gc, M> fmt::Debug for Any<'gc, M>
@@ -119,7 +120,7 @@ impl<'gc, M> Any<'gc, M> {
         R: for<'a> Rootable<'a> + 'static,
         Root<'gc, R>: Sized + Collect<'gc>,
     {
-        let val = memory::alloc(
+        let val = Gc::new(
             mc,
             Value::<M, Root<'gc, R>> {
                 header: AnyInner {
@@ -127,6 +128,7 @@ impl<'gc, M> Any<'gc, M> {
                     type_id: TypeId::of::<R>(),
                 },
                 value: data,
+                _share: Share::of_box::<Value<M, Root<'gc, R>>>(mc),
             },
         );
 

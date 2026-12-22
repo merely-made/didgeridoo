@@ -11,7 +11,7 @@ use gc_arena::{
 };
 
 use crate::{
-    memory::{self, MetricsAlloc},
+    memory::{MetricsAlloc, Share},
     Context, Error, Execution, Function, Stack, Thread,
 };
 
@@ -106,6 +106,7 @@ impl<'gc> Callback<'gc> {
         struct HeaderCallback<'gc, C> {
             header: CallbackInner<'gc>,
             callback: C,
+            _share: Share,
         }
 
         // SAFETY: We can't auto-implement `Collect` due to the function pointer lifetimes, but
@@ -118,7 +119,7 @@ impl<'gc> Callback<'gc> {
             }
         }
 
-        let hc = memory::alloc(
+        let hc = Gc::new(
             mc,
             HeaderCallback {
                 header: CallbackInner {
@@ -128,6 +129,7 @@ impl<'gc> Callback<'gc> {
                     },
                 },
                 callback,
+                _share: Share::of_box::<HeaderCallback<C>>(mc),
             },
         );
 
