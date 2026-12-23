@@ -158,7 +158,7 @@ dependencies = [
 
 [[package]]
 name = "didgeridoo"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "ahash",
  "allocator-api2",
@@ -174,7 +174,7 @@ dependencies = [
 
 [[package]]
 name = "didgeridoo-util"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "didgeridoo",
  "gc-arena",

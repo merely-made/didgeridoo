@@ -1,4 +1,4 @@
-## [Unreleased]
+## [0.5.0]
 
 * The count of a state's memory no longer needs `unsafe` pointer casts, and
   interned strings and threads are held by `GcWeak` instead of by address:

@@ -9,7 +9,7 @@ default-members = [
 ]
 
 [workspace.package]
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 authors = ["kyren <catherine@kyju.org>"]
 license = "MIT"
@@ -27,7 +27,7 @@ rand = "0.10"
 serde = "1.0"
 thiserror = "1.0"
 
-didgeridoo = { path = "./", version = "0.4.0" }
+didgeridoo = { path = "./", version = "0.5.0" }
 
 [package]
 name = "didgeridoo"
